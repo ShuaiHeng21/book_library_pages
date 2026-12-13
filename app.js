@@ -4,7 +4,7 @@ import {AUTH_API_URL} from './config.js?v=20261021-catalog';
 import {REPOSITORY,reconcile} from './github.js';
 import {SyncService,backendOrigin,checkConnection} from './sync-client.js?v=20261021-catalog';
 import {KEY,MAX_BOOKS,normalizeBook,parseBackup,mergeBooks,makeCSV} from './model.js?v=20261213-storage';
-import {openLibraryStorage} from './library-storage.js';
+import {openLibraryStorage} from './library-storage.js?v=20261213-save-fix';
 const $=s=>document.querySelector(s);let books=[],editingId=null,cover='',pendingImport=[],toastTimer,storageBroken=false,syncBusy=false,syncBase=[],syncTimer,auth=null,apiURL='';
 let libraryStorage,libraryRecord,libraryChannel,storageBusy=true;
 const names={all:'全部藏书',在读:'正在阅读',未读:'待读清单',已读:'已经读完',暂停:'暂时搁置',弃读:'不再继续'};
@@ -59,7 +59,7 @@ async function storeLibrary(next,base){
  try{
   libraryRecord=await libraryStorage.save({version:1,books:next,syncBase:base},libraryRecord?.revision??0);
  }catch(error){
-  if(error.code==='library_changed')throw error;
+  if(error.code==='library_changed'||error.code==='storage_timeout')throw error;
   throw Error(error.name==='QuotaExceededError'?'浏览器的书库存储空间不足，请先导出备份。':'浏览器无法保存书库，请先导出备份。',{cause:error});
  }
  books=next;
@@ -71,16 +71,22 @@ async function storeLibrary(next,base){
 async function persist(next){
  if(syncBusy||storageBusy){toast('书库正在处理数据，请稍候再保存修改');return false;}
  storageBusy=true;
+ const saveButton=$('#book-form button[type="submit"]');
+ saveButton.disabled=true;
+ saveButton.textContent='正在保存…';
  try{
   await storeLibrary(next,syncBase);
   setSyncStatus(auth?'本地已保存 · 等待同步':'本地已保存 · 尚未连接 GitHub');
   if(auth){clearTimeout(syncTimer);syncTimer=setTimeout(()=>syncLibrary(),1200);}
   return true;
  }catch(error){
+  setSyncStatus('本地保存失败 · '+error.message);
   toast(error.message);
   return false;
  }finally{
   storageBusy=false;
+  saveButton.disabled=false;
+  saveButton.textContent='保存书籍';
   void refreshLibrary();
  }
 }
