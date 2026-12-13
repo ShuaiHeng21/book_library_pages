@@ -3,12 +3,87 @@ import {canonicalISBN,lookupISBN,lookupSources} from './isbn.js?v=20261021-catal
 import {AUTH_API_URL} from './config.js?v=20261021-catalog';
 import {REPOSITORY,reconcile} from './github.js';
 import {SyncService,backendOrigin,checkConnection} from './sync-client.js?v=20261021-catalog';
-import {KEY,normalizeBook,parseBackup,mergeBooks,makeCSV} from './model.js?v=20261021-catalog';
+import {KEY,MAX_BOOKS,normalizeBook,parseBackup,mergeBooks,makeCSV} from './model.js?v=20261213-storage';
+import {openLibraryStorage} from './library-storage.js';
 const $=s=>document.querySelector(s);let books=[],editingId=null,cover='',pendingImport=[],toastTimer,storageBroken=false,syncBusy=false,syncBase=[],syncTimer,auth=null,apiURL='';
+let libraryStorage,libraryRecord,libraryChannel,storageBusy=true;
 const names={all:'全部藏书',在读:'正在阅读',未读:'待读清单',已读:'已经读完',暂停:'暂时搁置',弃读:'不再继续'};
 function toast(message){$('#toast').textContent=message;$('#toast').classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').classList.remove('show'),4500);}
-try{const stored=localStorage.getItem(KEY);if(stored){const data=JSON.parse(stored);books=parseBackup(data);syncBase=data.syncBase?parseBackup(data.syncBase):[];}}catch{storageBroken=true;toast('本地书库读取失败，已保留原始数据。请先导出原始数据或从备份恢复。');}
-function persist(next,{fromSync=false,base=syncBase}={}){if(syncBusy&&!fromSync){toast('正在同步，请稍候再保存修改');return false;}try{localStorage.setItem(KEY,JSON.stringify({version:1,books:next,syncBase:base}));books=next;syncBase=base;storageBroken=false;render();if(!fromSync){setSyncStatus(auth?'本地已保存 · 等待同步':'本地已保存 · 尚未连接 GitHub');if(auth){clearTimeout(syncTimer);syncTimer=setTimeout(()=>syncLibrary(),1200);}}return true;}catch{toast('保存失败：浏览器存储空间不足或不可用，请先导出备份。');return false;}}
+
+function readLibraryData(value){
+ const data=typeof value==='string'?JSON.parse(value):value;
+ const current=parseBackup(data);
+ const base=data.syncBase?(data.syncBase===data.books?current:parseBackup(data.syncBase)):[];
+ books=current;
+ syncBase=base;
+}
+async function initializeLibrary(){
+ try{
+  libraryStorage=await openLibraryStorage();
+  libraryRecord=await libraryStorage.initialize(()=>localStorage.getItem(KEY));
+  if(libraryRecord)readLibraryData(libraryRecord.data);
+ }catch{
+  storageBroken=true;
+  if(!libraryRecord){
+   try{const legacy=localStorage.getItem(KEY);if(legacy!==null)readLibraryData(legacy);}catch{}
+  }
+  toast('本地书库读取失败。可先导出原始数据，或从备份恢复。');
+ }finally{
+  storageBusy=false;
+ }
+ try{
+  libraryChannel=new BroadcastChannel('shuye.book-library');
+  libraryChannel.onmessage=()=>refreshLibrary();
+ }catch{}
+ render();
+}
+async function refreshLibrary(){
+ if(!libraryStorage||storageBusy||syncBusy)return;
+ try{
+  const record=await libraryStorage.read();
+  if(storageBusy||syncBusy||!record||record.revision<=(libraryRecord?.revision??0))return;
+  libraryRecord=record;
+  readLibraryData(record.data);
+  storageBroken=false;
+  render();
+  if($('#editor').open)$('#editor').close();
+  toast('书库已随另一个标签页更新');
+ }catch{
+  storageBroken=true;
+  toast('本地书库读取失败。可先导出原始数据，或从备份恢复。');
+ }
+}
+async function storeLibrary(next,base){
+ if(next.length>MAX_BOOKS||base.length>MAX_BOOKS)throw Error(`书库最多保存 ${MAX_BOOKS} 本书。`);
+ if(!libraryStorage)throw Error('浏览器的本地书库存储不可用，请先导出备份。');
+ try{
+  libraryRecord=await libraryStorage.save({version:1,books:next,syncBase:base},libraryRecord?.revision??0);
+ }catch(error){
+  if(error.code==='library_changed')throw error;
+  throw Error(error.name==='QuotaExceededError'?'浏览器的书库存储空间不足，请先导出备份。':'浏览器无法保存书库，请先导出备份。',{cause:error});
+ }
+ books=next;
+ syncBase=base;
+ storageBroken=false;
+ libraryChannel?.postMessage(libraryRecord.revision);
+ render();
+}
+async function persist(next){
+ if(syncBusy||storageBusy){toast('书库正在处理数据，请稍候再保存修改');return false;}
+ storageBusy=true;
+ try{
+  await storeLibrary(next,syncBase);
+  setSyncStatus(auth?'本地已保存 · 等待同步':'本地已保存 · 尚未连接 GitHub');
+  if(auth){clearTimeout(syncTimer);syncTimer=setTimeout(()=>syncLibrary(),1200);}
+  return true;
+ }catch(error){
+  toast(error.message);
+  return false;
+ }finally{
+  storageBusy=false;
+  void refreshLibrary();
+ }
+}
 function el(tag,cls,text){const node=document.createElement(tag);if(cls)node.className=cls;if(text!=null)node.textContent=text;return node;}
 function setStat(id,n){const node=$(id);node.replaceChildren(document.createTextNode(n),el('small','', '本'));}
 function render(){
@@ -24,22 +99,33 @@ function card(book){const node=el('button','book-card');node.type='button';node.
 function selectStatus(status){$('#status-filter').value=status;render();}
 document.querySelectorAll('[data-status]').forEach(n=>n.onclick=()=>selectStatus(n.dataset.status));document.querySelectorAll('[data-stat]').forEach(n=>n.onclick=()=>selectStatus(n.dataset.stat));$('#status-filter').onchange=render;$('#sort').onchange=render;$('#search').oninput=render;$('#reset-filters').onclick=()=>{$('#search').value='';selectStatus('all');};$('#view-toggle').onclick=()=>{const list=$('#books').classList.toggle('list');$('#view-toggle').textContent=list?'▦':'☷';$('#view-toggle').setAttribute('aria-label',list?'切换网格视图':'切换列表视图');$('#view-toggle').title=list?'切换网格视图':'切换列表视图';};
 function updateCover(){const preview=$('#cover-preview');preview.replaceChildren();if(cover){const img=el('img');img.src=cover;img.alt='书籍封面预览';preview.append(img);}else{const span=el('span','','＋');span.append(el('small','','上传封面'));preview.append(span);}$('#remove-cover').hidden=!cover;}
-function openEditor(book){if(syncBusy){toast('正在同步，请稍候再编辑');return;}if(storageBroken){toast('原始数据读取失败，请先在备份与迁移中导出原始数据，再导入备份恢复。');return;}editingId=book?.id||null;cover=book?.cover||'';const form=$('#book-form');form.reset();for(const name of ['title','author','isbn','publisher','location','tags','notes','status','progress','source','sourceUrl','fetchedAt'])form.elements[name].value=book?.[name]??(name==='status'?'未读':name==='progress'?0:'');$('#editor-title').textContent=book?'书籍详情 / 编辑':'添加一本书';$('#book-source-note').hidden=!book?.source;$('#book-source-note').textContent=book?.source?'书目信息来源：'+book.source+'；请核对版本。':'';$('#delete-book').hidden=!editingId;$('#cover-input').value='';updateCover();$('#editor').showModal();}
+function openEditor(book){if(syncBusy||storageBusy){toast('书库正在处理数据，请稍候再编辑');return;}if(storageBroken){toast('原始数据读取失败，请先在备份与迁移中导出原始数据，再导入备份恢复。');return;}editingId=book?.id||null;cover=book?.cover||'';const form=$('#book-form');form.reset();for(const name of ['title','author','isbn','publisher','location','tags','notes','status','progress','source','sourceUrl','fetchedAt'])form.elements[name].value=book?.[name]??(name==='status'?'未读':name==='progress'?0:'');$('#editor-title').textContent=book?'书籍详情 / 编辑':'添加一本书';$('#book-source-note').hidden=!book?.source;$('#book-source-note').textContent=book?.source?'书目信息来源：'+book.source+'；请核对版本。':'';$('#delete-book').hidden=!editingId;$('#cover-input').value='';updateCover();$('#editor').showModal();}
 $('#add-book').onclick=()=>openEditor();$('#empty-add').onclick=()=>openEditor();document.querySelectorAll('[data-close]').forEach(n=>n.onclick=()=>$('#'+n.dataset.close).close());document.querySelectorAll('dialog').forEach(d=>d.addEventListener('click',e=>{if(e.target===d){const r=d.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)d.close();}}));
 $('#book-form').elements.status.onchange=e=>{if(e.target.value==='已读')$('#book-form').elements.progress.value=100;};
 let coverBusy=false;
 $('#cover-input').onchange=async e=>{const file=e.target.files[0];if(!file)return;if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>5*1024*1024){toast('请选择 5 MB 以内的 JPG、PNG 或 WebP 图片');return;}coverBusy=true;try{const bitmap=await createImageBitmap(file);const scale=Math.min(1,600/Math.max(bitmap.width,bitmap.height));const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(bitmap.width*scale));canvas.height=Math.max(1,Math.round(bitmap.height*scale));const ctx=canvas.getContext('2d');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);bitmap.close();cover=canvas.toDataURL('image/jpeg',.8);updateCover();}catch{toast('无法读取这张图片，请换一张试试');}finally{coverBusy=false;}};$('#remove-cover').onclick=()=>{cover='';$('#cover-input').value='';updateCover();};
-$('#book-form').onsubmit=e=>{e.preventDefault();if(coverBusy){toast('正在处理封面，请稍候再保存');return;}try{const raw=Object.fromEntries(new FormData(e.target));raw.progress=Number(raw.progress);raw.cover=cover;const old=books.find(b=>b.id===editingId);if(old)Object.assign(raw,{id:old.id,createdAt:old.createdAt});raw.updatedAt=new Date().toISOString();const book=normalizeBook(raw);if(persist(old?books.map(b=>b.id===book.id?book:b):[...books,book])){$('#editor').close();toast(old?'书籍信息已更新':'书籍已加入你的书库');}}catch(error){toast(error.message);}};
-function confirmAction(title,message,action,label='确认删除'){$('#confirm-title').textContent=title;$('#confirm-message').textContent=message;$('#confirm-action').textContent=label;$('#confirm-action').onclick=()=>{if(action()!==false)$('#confirm-dialog').close();};$('#confirm-dialog').showModal();}
-$('#delete-book').onclick=()=>{const b=books.find(b=>b.id===editingId);if(!b)return;confirmAction('删除书籍？',`确定删除《${b.title}》及其阅读记录吗？`,()=>{if(!persist(books.filter(x=>x.id!==b.id)))return false;$('#editor').close();toast('书籍已删除');});};
+$('#book-form').onsubmit=async e=>{e.preventDefault();if(coverBusy){toast('正在处理封面，请稍候再保存');return;}try{const raw=Object.fromEntries(new FormData(e.target));raw.progress=Number(raw.progress);raw.cover=cover;const old=books.find(b=>b.id===editingId);if(old)Object.assign(raw,{id:old.id,createdAt:old.createdAt});raw.updatedAt=new Date().toISOString();const book=normalizeBook(raw);if(await persist(old?books.map(b=>b.id===book.id?book:b):[...books,book])){$('#editor').close();toast(old?'书籍信息已更新':'书籍已加入你的书库');}}catch(error){toast(error.message);}};
+function confirmAction(title,message,action,label='确认删除'){
+ const button=$('#confirm-action');
+ $('#confirm-title').textContent=title;
+ $('#confirm-message').textContent=message;
+ button.textContent=label;
+ button.onclick=async()=>{
+  button.disabled=true;
+  try{if(await action()!==false)$('#confirm-dialog').close();}
+  finally{button.disabled=false;}
+ };
+ $('#confirm-dialog').showModal();
+}
+$('#delete-book').onclick=()=>{const b=books.find(b=>b.id===editingId);if(!b)return;confirmAction('删除书籍？',`确定删除《${b.title}》及其阅读记录吗？`,async()=>{if(!await persist(books.filter(x=>x.id!==b.id)))return false;$('#editor').close();toast('书籍已删除');});};
 function openBackup(){render();$('#backup').showModal();}$('#backup-nav').onclick=openBackup;$('#export-button').onclick=openBackup;
 function download(content,type,name){const url=URL.createObjectURL(new Blob([content],{type}));const a=el('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);}
 function stamp(){const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;}
-$('#export-json').onclick=()=>{if(storageBroken){let raw;try{raw=localStorage.getItem(KEY);}catch{toast('浏览器存储无法访问');return;}if(raw)download(raw,'application/json','书页-原始数据-'+stamp()+'.json');return;}download(JSON.stringify({app:'shuye',version:1,exportedAt:new Date().toISOString(),books},null,2),'application/json','书页-完整备份-'+stamp()+'.json');toast('已生成 JSON 备份，请保存到安全的位置');};$('#export-csv').onclick=()=>{if(storageBroken){toast('请先导出原始数据或恢复备份');return;}download(makeCSV(books),'text/csv;charset=utf-8','书页-藏书清单-'+stamp()+'.csv');toast('已生成 CSV 藏书清单');};
-function pickImport(){$('#import-file').value='';$('#import-file').click();}['#import-button','#empty-import','#backup-import'].forEach(id=>$(id).onclick=pickImport);
+$('#export-json').onclick=()=>{if(storageBusy){toast('书库正在处理数据，请稍候再导出');return;}if(storageBroken){let data;try{data=libraryRecord?.data??localStorage.getItem(KEY);}catch{toast('浏览器存储无法访问');return;}if(data!==null){const raw=typeof data==='string'?data:JSON.stringify(data);download(raw,'application/json','书页-原始数据-'+stamp()+'.json');}return;}download(JSON.stringify({app:'shuye',version:1,exportedAt:new Date().toISOString(),books},null,2),'application/json','书页-完整备份-'+stamp()+'.json');toast('已生成 JSON 备份，请保存到安全的位置');};$('#export-csv').onclick=()=>{if(storageBusy||storageBroken){toast('书库正在处理数据或需要恢复，请稍候再导出');return;}download(makeCSV(books),'text/csv;charset=utf-8','书页-藏书清单-'+stamp()+'.csv');toast('已生成 CSV 藏书清单');};
+function pickImport(){if(storageBusy){toast('书库正在处理数据，请稍候再导入');return;}$('#import-file').value='';$('#import-file').click();}['#import-button','#empty-import','#backup-import'].forEach(id=>$(id).onclick=pickImport);
 $('#import-file').onchange=async e=>{const file=e.target.files[0];if(!file)return;if(file.size>25*1024*1024){toast('备份文件最大支持 25 MB');return;}try{pendingImport=parseBackup(JSON.parse(await file.text()));$('#import-summary').textContent=`备份中有 ${pendingImport.length} 本书，当前书库有 ${books.length} 本书。请选择导入方式。`;document.querySelector('[name="import-mode"][value="merge"]').checked=!storageBroken;document.querySelector('[name="import-mode"][value="replace"]').checked=storageBroken;document.querySelector('[name="import-mode"][value="merge"]').disabled=storageBroken;$('#import-dialog').showModal();}catch(error){toast(error instanceof SyntaxError?'文件不是有效的 JSON，现有书库未更改':error.message);}};
-$('#confirm-import').onclick=()=>{const replace=document.querySelector('[name="import-mode"]:checked').value==='replace';const apply=()=>{if(!persist(replace?pendingImport:mergeBooks(books,pendingImport)))return false;$('#import-dialog').close();if($('#backup').open)$('#backup').close();toast(`已导入 ${pendingImport.length} 本书`);pendingImport=[];};if(replace)confirmAction('替换当前书库？','当前书库将被备份内容替换，请确认已经保存所需的旧数据。',apply,'确认替换');else apply();};
-window.addEventListener('storage',e=>{if(e.key===KEY){try{const data=e.newValue?JSON.parse(e.newValue):{books:[]};books=parseBackup(data);syncBase=data.syncBase?parseBackup(data.syncBase):[];storageBroken=false;render();if($('#editor').open)$('#editor').close();toast('书库已随另一个标签页更新');}catch{toast('另一个标签页中的数据格式异常，请刷新检查');}}});render();
+$('#confirm-import').onclick=()=>{const replace=document.querySelector('[name="import-mode"]:checked').value==='replace';const incoming=pendingImport;const apply=async()=>{if(!await persist(replace?incoming:mergeBooks(books,incoming)))return false;$('#import-dialog').close();if($('#backup').open)$('#backup').close();toast(`已导入 ${incoming.length} 本书`);pendingImport=[];};if(replace)confirmAction('替换当前书库？','当前书库将被备份内容替换，请确认已经保存所需的旧数据。',apply,'确认替换');else void apply();};
+window.addEventListener('focus',refreshLibrary);
 
 const SESSION_KEY='shuye.github-session.v1',API_KEY='shuye.github-api.v1',FLOW_KEY='shuye.github-flow.v1';
 function setSyncStatus(message){$('#sync-status').textContent=message;$('#sync-label').textContent=message;}
@@ -56,29 +142,56 @@ $('#check-connection').onclick=async()=>{const button=$('#check-connection');but
 async function chooseConflicts(conflicts){const list=$('#conflict-list');list.replaceChildren();conflicts.forEach((conflict,index)=>{const box=el('section','conflict-card');box.append(el('strong','',conflict.local?.title||conflict.remote?.title||conflict.base.title));['local','remote'].forEach(side=>{const label=el('label','radio-row'),input=el('input');input.type='radio';input.name='conflict-'+index;input.value=side;const value=conflict[side],text=el('span');text.append(el('strong','',side==='local'?'本设备版本':'GitHub 云端版本'),el('small','',value?`${value.title} · ${value.status} · ${value.progress}%`:'已删除此书'));if(value){const details=el('details');details.append(el('summary','','查看完整信息'),el('pre','',JSON.stringify({...value,cover:value.cover?'[已保存封面]':''},null,2)));text.append(details);}label.append(input,text);box.append(label);});list.append(box);});
  return new Promise(resolve=>{const dialog=$('#conflicts-dialog');const onClose=()=>{dialog.removeEventListener('close',onClose);resolve(null);};dialog.addEventListener('close',onClose);$('#resolve-conflicts').onclick=()=>{const resolutions=Object.create(null);for(let i=0;i<conflicts.length;i++){const checked=document.querySelector('[name="conflict-'+i+'"]:checked');if(!checked){toast('请为每本冲突书籍选择一个版本');return;}resolutions[conflicts[i].id]=checked.value;}dialog.removeEventListener('close',onClose);dialog.close();resolve(resolutions);};dialog.showModal();});
 }
-async function syncLibrary(){if(!auth||syncBusy)return;if(storageBroken){toast('本地数据读取异常，请先备份和恢复后再同步');return;}if($('#editor').open||$('#scan-dialog').open){setSyncStatus('编辑完成后请点击立即同步');return;}syncBusy=true;$('#sync-now').disabled=true;const snapshot=JSON.stringify(books);const currentBase=structuredClone(syncBase);setSyncStatus('正在与 GitHub 同步…');
- try{const api=service();const remote=await api.read();remote.books=parseBackup(remote.books);let result=reconcile(currentBase,books,remote.books);if(result.conflicts.length){setSyncStatus('发现修改冲突 · 请确认版本');const resolutions=await chooseConflicts(result.conflicts);if(!resolutions){setSyncStatus('同步已取消 · 本地数据保留');return;}result=reconcile(currentBase,books,remote.books,resolutions);}
- if(JSON.stringify(books)!==snapshot)throw Error('另一个标签页修改了书库，请重新同步。');
- // Verify local capacity before sending changes to GitHub.
- const serialized=JSON.stringify({version:1,books:result.books,syncBase:result.books});
- try{localStorage.setItem('shuye.sync-preflight',serialized);localStorage.removeItem('shuye.sync-preflight');}catch{throw Error('本地空间不足，已停止同步。请先导出备份并减少封面。');}
- if(JSON.stringify(result.books)!==JSON.stringify(remote.books))await api.write(result.books,remote.sha);
- if(JSON.stringify(books)!==snapshot)throw Error('另一个标签页刚更新了书库；云端已保存，请再次同步检查。');
- if(!persist(result.books,{fromSync:true,base:result.books}))throw Error('云端已保存，本地保存失败。请导出备份后重新同步。');
- setSyncStatus('GitHub 已同步 · '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}));
- }catch(e){if(e.status===401)saveAuth(null);setSyncStatus('同步未完成 · '+e.message);toast(e.message);}finally{syncBusy=false;$('#sync-now').disabled=false;}
+async function syncLibrary(){
+ if(!auth||syncBusy)return;
+ if(storageBusy){setSyncStatus('本地保存完成后请点击立即同步');return;}
+ if(storageBroken){setSyncStatus('同步未完成 · 本地数据读取异常');toast('本地数据读取异常，请先备份和恢复后再同步');return;}
+ if($('#editor').open||$('#scan-dialog').open){setSyncStatus('编辑完成后请点击立即同步');return;}
+ syncBusy=true;
+ $('#sync-now').disabled=true;
+ setSyncStatus('正在与 GitHub 同步…');
+ let cloudSaved=false;
+ try{
+  const api=service();
+  const remote=await api.read();
+  remote.books=parseBackup(remote.books);
+  let result=reconcile(syncBase,books,remote.books);
+  if(result.conflicts.length){
+   setSyncStatus('发现修改冲突 · 请确认版本');
+   const resolutions=await chooseConflicts(result.conflicts);
+   if(!resolutions){setSyncStatus('同步已取消 · 本地数据保留');return;}
+   result=reconcile(syncBase,books,remote.books,resolutions);
+  }
+  if(JSON.stringify(result.books)!==JSON.stringify(remote.books)){
+   // Save the merged edits with the last known remote version so a failed upload can be retried.
+   await storeLibrary(result.books,remote.books);
+   await api.write(result.books,remote.sha);
+   cloudSaved=true;
+  }
+  await storeLibrary(result.books,result.books);
+  setSyncStatus('GitHub 已同步 · '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}));
+ }catch(error){
+  if(error.status===401)saveAuth(null);
+  const message=(cloudSaved?'云端已保存 · ':'')+error.message;
+  setSyncStatus('同步未完成 · '+message);
+  toast(message);
+ }finally{
+  syncBusy=false;
+  $('#sync-now').disabled=false;
+  void refreshLibrary();
+ }
 }
 async function initializeSync(){try{apiURL=localStorage.getItem(API_KEY)||AUTH_API_URL;if(apiURL==='https://shuai-lib.workers.dev'){apiURL=AUTH_API_URL;localStorage.setItem(API_KEY,apiURL);}if(apiURL)apiURL=backendOrigin(apiURL);const fragment=new URLSearchParams(location.hash.slice(1));if(fragment.has('shuye_session')){const token=fragment.get('shuye_session'),flow=fragment.get('flow'),expected=sessionStorage.getItem(FLOW_KEY);history.replaceState(null,'',location.pathname+location.search);sessionStorage.removeItem(FLOW_KEY);if(!expected||flow!==expected)throw Object.assign(Error('登录返回验证失败，请重新点击 GitHub 登录'),{code:'invalid_login_callback'});saveAuth({token});}
  if(!auth){const stored=sessionStorage.getItem(SESSION_KEY);if(stored)auth=JSON.parse(stored);}updateSyncUI();if(!apiURL){setSyncStatus('GitHub 同步 · 待配置后端');return;}if(auth){const info=await service().info();setSyncStatus('已登录 '+info.login+' · 准备同步');await syncLibrary();}else setSyncStatus('GitHub 同步 · 尚未登录');
  }catch(e){if(e.status===401||e.code==='invalid_login_callback'||e instanceof SyntaxError){try{saveAuth(null);}catch{auth=null;}}setSyncStatus('GitHub 同步 · '+e.message);updateSyncUI();}}
-window.addEventListener('online',()=>{if(auth)syncLibrary();});initializeSync();
+window.addEventListener('online',()=>{if(auth)syncLibrary();});
 
 let scanResult=null,lookupController=null,scanOperation=0,catalogBooks=[];
 const scanStatus=message=>{$('#scan-status').textContent=message;};
 const scanner=new BookScanner($('#scan-video'),isbn=>{$('#scan-isbn').value=isbn;queryScannedBook();},scanStatus);
 function cancelScanWork(){scanOperation++;lookupController?.abort();lookupController=null;scanner.stop();$('#lookup-isbn').disabled=false;}
 function resetScanResult(){scanResult=null;catalogBooks=[];$('#catalog-status').textContent='';$('#catalog-links').replaceChildren();$('#catalog-choice-label').hidden=true;$('#scan-result').hidden=true;$('#use-scan').hidden=true;$('#manual-scan').hidden=true;$('#scan-duplicate').hidden=true;}
-$('#scan-book').onclick=()=>{if(syncBusy||storageBroken){toast('请先完成同步或恢复本地数据，再添加书籍');return;}cancelScanWork();resetScanResult();$('#scan-isbn').value='';$('#scan-photo').value='';scanStatus('正在准备摄像头；也可拍照或输入 ISBN。');$('#scan-dialog').showModal();scanner.start();};
+$('#scan-book').onclick=()=>{if(syncBusy||storageBusy||storageBroken){toast('请先完成同步或恢复本地数据，再添加书籍');return;}cancelScanWork();resetScanResult();$('#scan-isbn').value='';$('#scan-photo').value='';scanStatus('正在准备摄像头；也可拍照或输入 ISBN。');$('#scan-dialog').showModal();scanner.start();};
 $('#scan-dialog').addEventListener('close',cancelScanWork);
 $('#start-camera').onclick=()=>{cancelScanWork();resetScanResult();scanner.start();};
 $('#stop-camera').onclick=()=>{scanner.stop();scanStatus('摄像头已停止，可拍照或输入 ISBN 查询。');};
@@ -102,6 +215,8 @@ async function queryScannedBook(){cancelScanWork();resetScanResult();const isbn=
 function showCatalogBook(index){const found=catalogBooks[index];if(!found)return;scanResult=found;const details=$('#scan-details');details.replaceChildren();for(const [label,value] of [['书名',found.title],['作者',found.author||'未收录'],['出版社',found.publisher||'未收录'],['ISBN',found.isbn],['来源',found.source]])details.append(el('dt','',label),el('dd','',value));$('#catalog-attribution').textContent='信息来源：'+found.source+'。请核对版本；下一步可修改、上传封面并选择阅读状态。';$('#scan-result').hidden=false;$('#use-scan').hidden=false;scanStatus('已找到 '+catalogBooks.length+' 条来源结果，请核对后继续录入。');}
 $('#catalog-choice').onchange=()=>showCatalogBook(Number($('#catalog-choice').value));
 $('#catalog-source').onchange=()=>{cancelScanWork();resetScanResult();scanStatus('已切换来源，点击查询书籍重新查询。');};
-function continueScannedBook(useResult){if(syncBusy||storageBroken){toast('请先完成同步或恢复数据，再添加书籍');return;}const isbn=canonicalISBN($('#scan-isbn').value);if(!isbn){scanStatus('请先输入有效 ISBN');return;}const draft=useResult&&scanResult?{...scanResult}:{isbn};$('#scan-dialog').close();openEditor(draft);$('#editor-title').textContent='确认并添加书籍';}
+function continueScannedBook(useResult){if(syncBusy||storageBusy||storageBroken){toast('请先完成同步或恢复数据，再添加书籍');return;}const isbn=canonicalISBN($('#scan-isbn').value);if(!isbn){scanStatus('请先输入有效 ISBN');return;}const draft=useResult&&scanResult?{...scanResult}:{isbn};$('#scan-dialog').close();openEditor(draft);$('#editor-title').textContent='确认并添加书籍';}
 $('#use-scan').onclick=()=>continueScannedBook(true);$('#manual-scan').onclick=()=>continueScannedBook(false);
 document.addEventListener('visibilitychange',()=>{if(document.hidden){scanner.stop();if($('#scan-dialog').open)scanStatus('摄像头已暂停，返回后可点击开启摄像头继续。');}});window.addEventListener('pagehide',()=>scanner.stop());
+setSyncStatus('正在读取本地书库…');
+void initializeLibrary().then(initializeSync);
