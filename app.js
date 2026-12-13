@@ -103,7 +103,49 @@ function openEditor(book){if(syncBusy||storageBusy){toast('书库正在处理数
 $('#add-book').onclick=()=>openEditor();$('#empty-add').onclick=()=>openEditor();document.querySelectorAll('[data-close]').forEach(n=>n.onclick=()=>$('#'+n.dataset.close).close());document.querySelectorAll('dialog').forEach(d=>d.addEventListener('click',e=>{if(e.target===d){const r=d.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)d.close();}}));
 $('#book-form').elements.status.onchange=e=>{if(e.target.value==='已读')$('#book-form').elements.progress.value=100;};
 let coverBusy=false;
-$('#cover-input').onchange=async e=>{const file=e.target.files[0];if(!file)return;if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>5*1024*1024){toast('请选择 5 MB 以内的 JPG、PNG 或 WebP 图片');return;}coverBusy=true;try{const bitmap=await createImageBitmap(file);const scale=Math.min(1,600/Math.max(bitmap.width,bitmap.height));const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(bitmap.width*scale));canvas.height=Math.max(1,Math.round(bitmap.height*scale));const ctx=canvas.getContext('2d');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);bitmap.close();cover=canvas.toDataURL('image/jpeg',.8);updateCover();}catch{toast('无法读取这张图片，请换一张试试');}finally{coverBusy=false;}};$('#remove-cover').onclick=()=>{cover='';$('#cover-input').value='';updateCover();};
+async function compressCover(file){
+ const bitmap=await createImageBitmap(file);
+ try{
+  const canvas=document.createElement('canvas');
+  const ctx=canvas.getContext('2d');
+  let longestSide=600;
+  for(;;){
+   const scale=Math.min(1,longestSide/Math.max(bitmap.width,bitmap.height));
+   canvas.width=Math.max(1,Math.round(bitmap.width*scale));
+   canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+   ctx.fillStyle='#ffffff';
+   ctx.fillRect(0,0,canvas.width,canvas.height);
+   ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);
+   for(const quality of [.8,.7,.6,.5]){
+    const compressed=canvas.toDataURL('image/jpeg',quality);
+    // Include the base64 overhead in the 100 KB storage budget.
+    if(compressed.startsWith('data:image/jpeg;base64,')&&compressed.length<100000)return compressed;
+   }
+   if(longestSide<=150)throw Error('无法将图片压缩至 100 KB 以下，请换一张图片');
+   longestSide=Math.max(150,Math.floor(longestSide*.8));
+  }
+ }finally{
+  bitmap.close();
+ }
+}
+$('#cover-input').onchange=async e=>{
+ const file=e.target.files[0];
+ if(!file)return;
+ if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>5*1024*1024){
+  toast('请选择 5 MiB 以内的 JPG、PNG 或 WebP 图片');
+  return;
+ }
+ coverBusy=true;
+ try{
+  cover=await compressCover(file);
+  updateCover();
+ }catch(error){
+  toast(error.message||'无法读取这张图片，请换一张试试');
+ }finally{
+  coverBusy=false;
+ }
+};
+$('#remove-cover').onclick=()=>{cover='';$('#cover-input').value='';updateCover();};
 $('#book-form').onsubmit=async e=>{e.preventDefault();if(coverBusy){toast('正在处理封面，请稍候再保存');return;}try{const raw=Object.fromEntries(new FormData(e.target));raw.progress=Number(raw.progress);raw.cover=cover;const old=books.find(b=>b.id===editingId);if(old)Object.assign(raw,{id:old.id,createdAt:old.createdAt});raw.updatedAt=new Date().toISOString();const book=normalizeBook(raw);if(await persist(old?books.map(b=>b.id===book.id?book:b):[...books,book])){$('#editor').close();toast(old?'书籍信息已更新':'书籍已加入你的书库');}}catch(error){toast(error.message);}};
 function confirmAction(title,message,action,label='确认删除'){
  const button=$('#confirm-action');
